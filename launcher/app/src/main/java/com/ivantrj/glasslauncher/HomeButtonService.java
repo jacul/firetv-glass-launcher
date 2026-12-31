@@ -6,6 +6,8 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.pm.PackageManager;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.SystemClock;
 import android.view.KeyEvent;
 import android.view.accessibility.AccessibilityEvent;
@@ -40,12 +42,18 @@ public class HomeButtonService extends AccessibilityService {
      */
     static volatile long launchedAt;
     private static final long HANDOFF_MS = 1500;
+    private static final long REDIRECT_DELAY_MS = 180;
 
     private long lastLaunch;
     private final Map<String, Boolean> launchable = new HashMap<>();
+    private final Handler main = new Handler(Looper.getMainLooper());
+    private final Runnable pendingGlass = this::openGlass;
 
     private final BroadcastReceiver screenOff = new BroadcastReceiver() {
-        @Override public void onReceive(Context c, Intent i) { bypass = false; }
+        @Override public void onReceive(Context c, Intent i) {
+            main.removeCallbacks(pendingGlass);
+            bypass = false;
+        }
     };
 
     @Override
@@ -56,6 +64,7 @@ public class HomeButtonService extends AccessibilityService {
     @Override
     public void onDestroy() {
         super.onDestroy();
+        main.removeCallbacks(pendingGlass);
         try {
             unregisterReceiver(screenOff);
         } catch (IllegalArgumentException ignored) {
@@ -73,13 +82,30 @@ public class HomeButtonService extends AccessibilityService {
     public void onAccessibilityEvent(AccessibilityEvent event) {
         if (event.getEventType() != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED || event.getPackageName() == null) return;
         String pkg = event.getPackageName().toString();
+        String cls = event.getClassName() == null ? "" : event.getClassName().toString();
         if (pkg.equals(AMAZON_LAUNCHER)) {
+            if (cls.contains("Settings")) {
+                // Fire OS hosts Settings inside com.amazon.tv.launcher (often ~70ms after a
+                // transient HomeActivity_vNext hop): cancel any pending redirect and clear
+                // bypass so backing out of Settings returns cleanly to Glass.
+                main.removeCallbacks(pendingGlass);
+                bypass = false;
+                launchedAt = 0;
+                return;
+            }
+            if (!cls.contains("HomeActivity")) return;
             if (SystemClock.uptimeMillis() - launchedAt < HANDOFF_MS) bypass = true;
-            if (!bypass) openGlass();
-        } else if (bypass && isApp(pkg) && SystemClock.uptimeMillis() - launchedAt >= HANDOFF_MS) {
-            // An app opened from the Amazon launcher: next time Home goes to Glass again.
-            // System overlays (Alexa, notifications, Settings panels) don't count.
-            bypass = false;
+            if (!bypass) {
+                main.removeCallbacks(pendingGlass);
+                main.postDelayed(pendingGlass, REDIRECT_DELAY_MS);
+            }
+        } else {
+            main.removeCallbacks(pendingGlass);
+            if (bypass && isApp(pkg) && SystemClock.uptimeMillis() - launchedAt >= HANDOFF_MS) {
+                // An app opened from the Amazon launcher: next time Home goes to Glass again.
+                // System overlays (Alexa, notifications, Settings panels) don't count.
+                bypass = false;
+            }
         }
     }
 
@@ -96,6 +122,7 @@ public class HomeButtonService extends AccessibilityService {
     }
 
     private void openGlass() {
+        main.removeCallbacks(pendingGlass);
         long now = SystemClock.uptimeMillis();
         if (now - lastLaunch < 600) return; // one launch per Home press / launcher flash
         lastLaunch = now;
